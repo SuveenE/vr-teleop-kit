@@ -37,12 +37,16 @@ from vr_teleop_kit.lerobot.cli import (
     ik_kwargs_from_args,
     parse_rest_pose_env,
 )
+from vr_teleop_kit.ik.profiles import PROFILES, get_profile
 
 from lerobot.utils.utils import init_logging
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--robot", default="dk1", choices=sorted(PROFILES),
+                    help="arm profile (default: dk1). Selects model, rest pose "
+                         "and gripper convention.")
     ap.add_argument("--ws-url", default="ws://127.0.0.1:8443/ws")
     ap.add_argument("--freq", type=int, default=200, help="IK loop rate (Hz)")
     ap.add_argument("--id", default="vr-teleop-sim",
@@ -55,12 +59,15 @@ def main() -> None:
     logger = logging.getLogger(__name__)
     logger.setLevel(logging.INFO)
 
-    fallback = [0.0, float(np.pi / 2), float(np.pi / 2), 0.0, 0.0, 0.0]
+    # Rest-pose fallback comes from the selected profile; LEFT/RIGHT_REST_POSE
+    # env vars still override per arm.
+    fallback = [float(x) for x in get_profile(args.robot).q_rest]
     rest_left = parse_rest_pose_env("LEFT_REST_POSE", fallback)
     rest_right = parse_rest_pose_env("RIGHT_REST_POSE", fallback)
 
     ik_overrides = ik_kwargs_from_args(args)
     logger.info("======== pure-sim vr-teleop config ========")
+    logger.info("robot        : %s", args.robot)
     logger.info("ws_url       : %s", args.ws_url)
     logger.info("freq         : %d Hz", args.freq)
     logger.info("rest         : left=%s  right=%s",
@@ -72,6 +79,7 @@ def main() -> None:
 
     teleop = BiQuestTeleoperator(BiQuestTeleoperatorConfig(
         id=args.id,
+        robot=args.robot,
         ws_url=args.ws_url,
         rest_qpos_left=rest_left,
         rest_qpos_right=rest_right,

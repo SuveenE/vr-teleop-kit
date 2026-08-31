@@ -55,8 +55,8 @@ src/vr_teleop_kit/
 ├── core/      robot-agnostic: clutch-relative pose mapping + reach limit
 ├── relay/     robot-agnostic: FastAPI WebSocket relay, WebRTC cameras,
 │              and the WebXR page served to the Quest
-├── ik/        DK1-tuned: decoupled IK (MuJoCo model
-│              built from the DK1 URDF, wrist-anchor geometry, mount frames)
+├── ik/        per-arm: decoupled IK + arm profiles (MuJoCo model,
+│              wrist-anchor geometry, rest pose); ships dk1 and yam
 └── lerobot/   thin adapter: LeRobot Teleoperator classes wiring core+ik
                into the LeRobot action interface
 ```
@@ -174,6 +174,43 @@ and asserts on the resulting actions (no headset needed).
 so they need the `[lerobot]` extra — installed by the Install command
 above, not just the bare package.)
 
+The viewer, the pure-sim loop and the smoke test all take a `--robot`
+flag selecting the arm profile (`dk1` — the default — or `yam`). See the
+next section for the YAM bimanual sim.
+
+## Simulating the I2RT YAM arm
+
+The YAM arm is supported as a second profile (`--robot yam`). It uses the
+MuJoCo model from
+[`mujoco_menagerie`](https://github.com/google-deepmind/mujoco_menagerie)
+(`i2rt_yam/scene.xml`), which is not vendored; point `YAM_MJCF` at it:
+
+```bash
+export YAM_MJCF=/path/to/mujoco_menagerie/i2rt_yam/scene.xml
+```
+
+Then run the same three-terminal workflow, with both YAM arms rendered
+side by side in a single viewer:
+
+```bash
+vr-teleop-relay                                   # terminal 1
+python tools/viewer_client.py --robot yam --bimanual   # terminal 2
+python examples/pure_sim.py --robot yam           # terminal 3
+# Quest browser → Start Teleop → squeeze a grip
+```
+
+`--bimanual` places the left arm at `+y` and the right at `-y` (control
+`--base-offset`, default 0.25 m). Without it the viewer shows one arm
+(`--arm left|right`); run two instances for two windows. Headless check:
+
+```bash
+python -m vr_teleop_kit.ik.decoupled_ik --robot yam   # IK self-test
+python tools/smoke_test.py --robot yam                # full pipeline, fake Quest
+```
+
+This path is kinematic playback (the viewer applies the IK's joint
+angles with `mj_forward`); there is no contact physics or grasping.
+
 ## Use as a LeRobot Teleoperator
 
 The adapter emits the exact action dict the DK1 followers expect
@@ -244,32 +281,60 @@ and prefixing the keys with `left_` / `right_`. Any driver that implements
 the method with this contract gets grasp-force haptics with no other
 changes.
 
-## Configuration that is DK1-specific
+## Robot selection and per-arm configuration
 
-- **URDF path**: `DK1_URDF` env var or `urdf_path` in the config. The
-  URDF lives in the [trlc-dk1
-  repo](https://github.com/robot-learning-co/trlc-dk1) and is not
-  vendored here.
+- **Robot profile**: `robot` in the config (or `--robot` on the tools) —
+  `dk1` (default) or `yam`. The profile supplies the model env var, the
+  IK site geometry, the rest pose, the gripper qpos convention and the
+  singularity threshold (`ik/profiles.py`).
+- **Model path**: `urdf_path` in the config (any model path — URDF or
+  MJCF), or the profile's env var (`DK1_URDF` / `YAM_MJCF`). Neither the
+  DK1 URDF (from the
+  [trlc-dk1 repo](https://github.com/robot-learning-co/trlc-dk1)) nor the
+  YAM MJCF (from `mujoco_menagerie`) is vendored here.
 - **`r_calib`** (config): the fixed rotation from the Quest's
   `local-floor` world frame into the arm base frame. The default assumes
   the operator faces the robot's front; if your mounting differs,
   re-derive it by mapping the operator's forward/left/up directions onto
   arm-base axes (the per-engage yaw correction handles the operator
-  turning in the room, so only the axis convention matters).
+  turning in the room, so only the axis convention matters). The default
+  works for both DK1 and YAM (both are x-forward, y-left, z-up).
 - **Rest poses** (`rest_qpos_left/right`): where the arms park and what
-  the IK's posture bias pulls toward.
+  the IK's posture bias pulls toward. Default (unset) is the profile's
+  rest pose.
 
 ## Adapting to a different arm
 
 The `core/` mapping, the `relay/`, and the web client carry over to any
-arm unchanged. The IK does not: `ik/` is written against the DK1's
-geometry (the wrist-anchor site placement, the gripper-mount frame, a
-6-DoF arm with a roughly spherical wrist whose joints split 3+3 into
-position/orientation). Porting means rebuilding `ik/model.py`'s site
-construction for your URDF and checking the decoupling assumption, not
-just retuning gains. (The camera panel ids — `top`, `left_wrist`,
-`right_wrist` — are also fixed in the relay and web client; rename or
-extend them there if your arm has a different camera set.)
+arm unchanged. The IK is parameterized by an **arm profile**
+(`ik/profiles.py`): a small frozen dataclass holding the model file's env
+var, the two IK sites (the end-effector target and the wrist-invariant
+position anchor), the rest pose, the gripper qpos convention, and the
+singularity-damping threshold. Two profiles ship — `dk1` (TRLC-DK1,
+URDF) and `yam` (I2RT YAM, MJCF) — selected with `config.robot` /
+`--robot`.
+
+Adding a third arm is a new `ArmProfile` entry plus a check of the
+decoupling assumption. The solver assumes a 6-DoF arm with a roughly
+spherical wrist whose joints split 3+3 into position (joints 1-3) and
+orientation (joints 4-6); it asserts `arm_dofs == 6` and computes wrist
+manipulability as `|det(J_rot)|`. For your arm you need:
+
+- the position anchor placed upstream of joint 4 so it is
+  wrist-invariant (the `j4_anchor` site — see the DK1/YAM `pos` values in
+  `profiles.py` for the "joint-4 pivot + ~10 cm" recipe),
+- a confirmation that joints 4-6 form an (orthogonal) wrist so the
+  gimbal model holds,
+- the gripper qpos endpoints and per-finger signs, and
+- `w0` retuned to your arm's position-Jacobian scale (sweep
+  `|det(J_pos_arm)|` over the workspace; pick `w0` just below the value
+  in the usable volume so the damping ramp stays at 0 there).
+
+The bare package (numpy, mujoco, websockets) plus a MuJoCo model is
+enough to run `python -m vr_teleop_kit.ik.decoupled_ik --robot <name>`.
+(The camera panel ids — `top`, `left_wrist`, `right_wrist` — are still
+fixed in the relay and web client; rename or extend them there if your
+arm has a different camera set.)
 
 ## License
 

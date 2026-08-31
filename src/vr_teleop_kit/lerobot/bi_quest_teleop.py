@@ -80,6 +80,7 @@ except ImportError as e:  # pragma: no cover
 from ..core.pose_mapping import ClutchPoseMapper
 from ..ik.model import DEFAULT_Q_REST
 from ..ik.decoupled_ik import DecoupledIKSolver
+from ..ik.profiles import DK1, get_profile
 
 logger = logging.getLogger(__name__)
 
@@ -113,11 +114,14 @@ NQ = 8  # arm (6) + 2 gripper-finger sliders
 # (typically the cloudflared tunnel) stalls and then floods.
 XR_FRAME_STALE_TIMEOUT_S = 0.2
 
-# Gripper prismatic range from the URDF (`gripper_left`, `gripper_right`).
-# Both fingers share the same qpos scale: -0.045 = closed (fingers converge),
-# 0.001 = barely open. Trigger=0 → open (upper), trigger=1 → closed (lower).
-GRIPPER_QPOS_OPEN = 0.001
-GRIPPER_QPOS_CLOSED = -0.045
+# DK1 gripper prismatic range, kept as module constants for back-compat.
+# The per-arm values now live on the arm profile (see ik/profiles.py);
+# each teleop reads them from `self._profile` so a YAM (anti-symmetric
+# fingers, opposite sign) works without touching this module. -0.045 =
+# closed (fingers converge), 0.001 = barely open. Trigger=0 → open,
+# trigger=1 → closed.
+GRIPPER_QPOS_OPEN = DK1.gripper_qpos_open
+GRIPPER_QPOS_CLOSED = DK1.gripper_qpos_closed
 
 
 def _yaw_from_quat_xyzw(q_xyzw) -> float:
@@ -145,29 +149,41 @@ class BiQuestTeleoperatorConfig(TeleoperatorConfig):
     They serve two roles: (a) the teleop initialises each arm's qpos here
     so the first `send_action` moves the physical follower toward the
     rest pose; (b) the IK Tikhonov bias pulls toward this pose, breaking
-    the elbow-flip ambiguity. Default is the elbow-up
-    [0, π/2, π/2, 0, 0, 0]; override per machine to match wherever your
+    the elbow-flip ambiguity. Default (None) is the selected robot
+    profile's rest pose; override per machine to match wherever your
     setup parks the arms.
+
+    `robot` selects the arm profile (see ik/profiles.py): "dk1" (the
+    default, TRLC-DK1) or "yam" (I2RT YAM). The profile supplies the model
+    file's env var, the IK site geometry, the rest pose, the gripper qpos
+    convention, and the singularity-damping threshold. `urdf_path` (any
+    model path — URDF or MJCF) and the None-defaulted `rest_qpos_*` / `w0`
+    fields override the profile when set explicitly.
     """
 
+    robot: str = "dk1"
     ws_url: str = "ws://127.0.0.1:8443/ws"
     publish_ik_state: bool = True
     connect_timeout_s: float = 5.0
-    # Path to the DK1 follower URDF (deliberately not vendored — clone
-    # github.com/robot-learning-co/trlc-dk1). Empty string falls
-    # back to the DK1_URDF environment variable.
+    # Path to the arm model. For DK1 this is the follower URDF (not
+    # vendored — clone github.com/robot-learning-co/trlc-dk1); for YAM the
+    # menagerie MJCF. Empty string falls back to the profile's model env
+    # var (DK1_URDF / YAM_MJCF).
     urdf_path: str = ""
     # 3x3 rotation (row-major) taking Quest world vectors into the arm
     # base frame. See DEFAULT_R_CALIB above for the convention and the
     # README for how to re-derive it for a different mounting.
     r_calib: list[list[float]] = field(default_factory=lambda: [row[:] for row in DEFAULT_R_CALIB])
-    rest_qpos_left: list[float] = field(default_factory=lambda: DEFAULT_Q_REST.tolist())
-    rest_qpos_right: list[float] = field(default_factory=lambda: DEFAULT_Q_REST.tolist())
+    # None -> the robot profile's rest pose (resolved in __init__).
+    rest_qpos_left: list[float] | None = None
+    rest_qpos_right: list[float] | None = None
 
     # IK / mapping knobs.
     lam: float = 0.05  # Position-solve base damping
     lam0: float = 0.15  # Adaptive-damping ramp amplitude near singular
-    w0: float = 0.05  # Manipulability threshold where ramp starts
+    # Manipulability threshold where the ramp starts. None -> the robot
+    # profile's value (it scales with arm geometry).
+    w0: float | None = None
     mu: float = 0.02  # Tikhonov stiffness toward q_rest
     # Wrist (orientation sub-solve) damping — same recipe, separate scale:
     # the wrist manipulability |det J_rot| ≈ |cos θ5| lives in [0, 1].
@@ -265,6 +281,10 @@ class BiQuestTeleoperator(Teleoperator):
         super().__init__(config)
         self.config = config
 
+        # Resolve the arm profile: supplies the model, IK site geometry,
+        # rest pose, gripper qpos convention and singularity threshold.
+        self._profile = get_profile(config.robot)
+
         self._r_calib = np.asarray(config.r_calib, dtype=float)
         if self._r_calib.shape != (3, 3):
             raise ValueError(
@@ -280,9 +300,15 @@ class BiQuestTeleoperator(Teleoperator):
         # capture an engage frame from outdated controller data.
         self._last_xr_frame_time: float = 0.0
 
+        # Rest poses default to the profile's when unset.
+        profile_rest = list(self._profile.q_rest)
         rest_qpos = {
-            "left": np.asarray(config.rest_qpos_left, dtype=float),
-            "right": np.asarray(config.rest_qpos_right, dtype=float),
+            "left": np.asarray(
+                config.rest_qpos_left if config.rest_qpos_left is not None
+                else profile_rest, dtype=float),
+            "right": np.asarray(
+                config.rest_qpos_right if config.rest_qpos_right is not None
+                else profile_rest, dtype=float),
         }
         for hand, q in rest_qpos.items():
             if q.shape != (ARM_DOFS,):
@@ -294,10 +320,11 @@ class BiQuestTeleoperator(Teleoperator):
             qpos_init = np.zeros(NQ)
             qpos_init[:ARM_DOFS] = q_rest
             arm_solver = DecoupledIKSolver(
-                urdf_path=config.urdf_path or None,
+                profile=self._profile,
+                model_path=config.urdf_path or None,
                 lam_pos=config.lam,
                 lam0=config.lam0,
-                w0=config.w0,
+                w0=config.w0,  # None -> the profile's w0
                 mu=config.mu,
                 lam_rot=config.lam_rot,
                 lam0_rot=config.lam0_rot,
@@ -378,6 +405,19 @@ class BiQuestTeleoperator(Teleoperator):
         # rad/s.
         self._last_get_action_t: float | None = None
         self._loop_hz: float | None = None
+
+    # ---------- helpers ----------
+
+    def _write_gripper_qpos(self, arm: dict, g: float) -> None:
+        """Write the normalized gripper command `g` (0=open, 1=closed) into
+        the arm's finger qpos slots for the sim mirror, using the profile's
+        endpoints and per-finger signs. DK1 writes both fingers the same;
+        YAM's fingers are anti-symmetric (sign -1 on the second)."""
+        base = self._profile.gripper_qpos_open + g * (
+            self._profile.gripper_qpos_closed - self._profile.gripper_qpos_open
+        )
+        for i, sign in enumerate(self._profile.gripper_finger_signs):
+            arm["qpos"][ARM_DOFS + i] = sign * base
 
     # ---------- Teleoperator interface ----------
 
@@ -638,9 +678,7 @@ class BiQuestTeleoperator(Teleoperator):
                 if gkey in obs:
                     g = float(np.clip(obs[gkey], 0.0, 1.0))
                     arm["trigger"] = g
-                    grip_qpos = GRIPPER_QPOS_OPEN + g * (GRIPPER_QPOS_CLOSED - GRIPPER_QPOS_OPEN)
-                    arm["qpos"][6] = grip_qpos
-                    arm["qpos"][7] = grip_qpos
+                    self._write_gripper_qpos(arm, g)
                 # Cancel any in-flight go-home rest ramp: it has no
                 # ``engaged`` guard, so a ramp started before the handoff
                 # would keep overwriting ``qpos[:6]`` and clobber the seed
@@ -851,9 +889,7 @@ class BiQuestTeleoperator(Teleoperator):
         # trigger pressure outside an active intervention.
         if arm["engaged"]:
             arm["trigger"] = trigger
-            grip_qpos = GRIPPER_QPOS_OPEN + trigger * (GRIPPER_QPOS_CLOSED - GRIPPER_QPOS_OPEN)
-            arm["qpos"][6] = grip_qpos
-            arm["qpos"][7] = grip_qpos
+            self._write_gripper_qpos(arm, trigger)
 
         # Per-arm "go home" ramp owns qpos while active: linearly interpolate
         # qpos[:6] from start → rest target over rest_ramp_duration_s, then
