@@ -11,19 +11,22 @@ subscribes from the other side. Verifies:
   - trigger pull drives right_gripper.pos
   - left arm stays at home (untouched in this test)
 
-Prereqs: relay running locally (vr-teleop-relay), lerobot installed,
-DK1_URDF pointing at the URDF.
+Prereqs: relay running locally (vr-teleop-relay), lerobot installed, and
+the selected robot's model env var set (DK1_URDF for dk1, YAM_MJCF for
+yam).
 
 Run:
-    python tools/smoke_test.py
+    python tools/smoke_test.py                 # dk1 (default)
+    python tools/smoke_test.py --robot yam
+    python tools/smoke_test.py --robot yam ws://127.0.0.1:8443/ws
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import math
-import sys
 import threading
 import time
 
@@ -33,9 +36,10 @@ from vr_teleop_kit.lerobot.bi_quest_teleop import (
     BiQuestTeleoperator,
     BiQuestTeleoperatorConfig,
 )
+from vr_teleop_kit.ik.profiles import PROFILES
 
-# Optional override: python tools/smoke_test.py ws://127.0.0.1:8443/ws
-WS_URL = sys.argv[1] if len(sys.argv) > 1 else "ws://127.0.0.1:8443/ws"
+# Set by main() from CLI args.
+WS_URL = "ws://127.0.0.1:8443/ws"
 
 
 def _frame(right_pos, right_grip, right_trigger, left_pos=None, viewer_yaw_deg=0.0):
@@ -94,9 +98,20 @@ def fmt_action(a, hand):
 
 
 def main() -> None:
-    print(f"connecting BiQuestTeleoperator to {WS_URL}")
+    global WS_URL
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("url", nargs="?", default=WS_URL,
+                    help="relay WebSocket URL (default: ws://127.0.0.1:8443/ws)")
+    ap.add_argument("--robot", default="dk1", choices=sorted(PROFILES),
+                    help="arm profile to test (default: dk1)")
+    args = ap.parse_args()
+    WS_URL = args.url
+
+    print(f"connecting BiQuestTeleoperator ({args.robot}) to {WS_URL}")
     teleop = BiQuestTeleoperator(
-        BiQuestTeleoperatorConfig(id="smoke", ws_url=WS_URL, publish_ik_state=False)
+        BiQuestTeleoperatorConfig(
+            id="smoke", robot=args.robot, ws_url=WS_URL, publish_ik_state=False
+        )
     )
     teleop.connect()
     assert teleop.is_connected, "teleop failed to connect"

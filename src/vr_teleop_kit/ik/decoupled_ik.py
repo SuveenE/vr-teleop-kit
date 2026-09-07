@@ -36,12 +36,14 @@ import mujoco
 import numpy as np
 
 try:
-    from .model import build_model_with_tool0_site
+    from .model import build_model
+    from .profiles import DK1, PROFILES, ArmProfile, get_profile
 except ImportError:  # allow running this file directly as a script
     import sys as _sys
     from pathlib import Path as _Path
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
-    from vr_teleop_kit.ik.model import build_model_with_tool0_site
+    from vr_teleop_kit.ik.model import build_model
+    from vr_teleop_kit.ik.profiles import DK1, PROFILES, ArmProfile, get_profile
 
 
 def _quat_wxyz_to_R(q: np.ndarray) -> np.ndarray:
@@ -98,7 +100,7 @@ class DecoupledIKSolver:
         urdf_path: Path | None = None,
         lam_pos: float = 0.05,
         lam0: float = 0.15,
-        w0: float = 0.05,
+        w0: float | None = None,
         mu: float = 0.02,
         lam_rot: float = 0.05,
         lam0_rot: float = 0.4,
@@ -106,17 +108,31 @@ class DecoupledIKSolver:
         rot_err_hold: float = 2.2,
         q_rest: np.ndarray | None = None,
         max_dq_per_joint: list[float] | None = None,
+        profile: ArmProfile | str = DK1,
+        model_path: Path | None = None,
     ) -> None:
+        self.profile = get_profile(profile)
+        # The 3+3 position/orientation decoupling is structural to this
+        # solver; a non-6-DoF arm needs a different one, so refuse it up
+        # front instead of silently mis-slicing the Jacobians.
+        if self.profile.arm_dofs != 6:
+            raise ValueError(
+                f"DecoupledIKSolver requires a 6-DoF arm; profile "
+                f"{self.profile.name!r} declares arm_dofs="
+                f"{self.profile.arm_dofs}"
+            )
+
         self.lam_pos = float(lam_pos)
         self.lam0 = float(lam0)
-        self.w0 = float(w0)
+        # w0 scales with arm geometry; fall back to the profile's value.
+        self.w0 = float(self.profile.w0 if w0 is None else w0)
         self.mu = float(mu)
         self.lam_rot = float(lam_rot)
         self.lam0_rot = float(lam0_rot)
         self.w0_rot = float(w0_rot)
         self.rot_err_hold = float(rot_err_hold)
         self.q_rest_123 = (
-            np.array([0.0, np.pi / 2, np.pi / 2], dtype=float)
+            np.asarray(self.profile.q_rest, dtype=float)[:3].copy()
             if q_rest is None else np.asarray(q_rest, dtype=float)[:3].copy()
         )
         self.max_dq_per_joint = (
@@ -124,20 +140,20 @@ class DecoupledIKSolver:
             else np.asarray(max_dq_per_joint, dtype=float).reshape(6).copy()
         )
 
-        self.model, self.data = build_model_with_tool0_site(urdf_path)
-        # Joint limits straight from the compiled model (i.e. the URDF) —
-        # nothing transcribed by hand.
+        # `model_path` and the legacy `urdf_path` argument are aliases; the
+        # explicit `model_path` wins if both are given.
+        self.model, self.data = build_model(self.profile, model_path or urdf_path)
+        # Joint limits straight from the compiled model — nothing
+        # transcribed by hand.
         self.joint_limits = self.model.jnt_range[:6].copy()
 
         self.site_id = mujoco.mj_name2id(
-            self.model, mujoco.mjtObj.mjOBJ_SITE, "tool0"
+            self.model, mujoco.mjtObj.mjOBJ_SITE, self.profile.tool_site.name
         )
-        # Position-task anchor — a named site on link3-4, 10 cm past joint
-        # 4 along the link3→link4 direction. Fully wrist-invariant since
-        # it lives upstream of joint 4. See ik/solver.py for the exact
-        # site placement and the rationale.
+        # Position-task anchor — a named site upstream of joint 4 (fully
+        # wrist-invariant). See profiles.py for its exact placement.
         self.j4_site_id = mujoco.mj_name2id(
-            self.model, mujoco.mjtObj.mjOBJ_SITE, "j4_anchor"
+            self.model, mujoco.mjtObj.mjOBJ_SITE, self.profile.anchor_site.name
         )
         if -1 in (self.site_id, self.j4_site_id):
             raise RuntimeError("DecoupledIKSolver: required site missing from model")
@@ -152,6 +168,11 @@ class DecoupledIKSolver:
         self.last_pos_err_norm: float = 0.0
         self.last_singularity_proximity: float = 0.0
         self.last_wrist_gimbal_proximity: float = 0.0
+        # Frozen world-frame (j4 − EE) captured on clutch engage. While set,
+        # the position task is "move j4 by the controller translation"
+        # and ignores target orientation — so a wrist twist cannot move
+        # joints 1-3. None = full-pose back-projection (self-test / FK).
+        self._pos_anchor_offset: np.ndarray | None = None
 
     def _fk(self, qpos: np.ndarray) -> None:
         """Run kinematics + comPos (required for the site Jacobians in solve())."""
@@ -169,11 +190,28 @@ class DecoupledIKSolver:
         return pos, quat
 
     def j4_anchor_xpos(self) -> np.ndarray:
-        """World position of the j4_anchor site at the most recent FK. This
-        is the wrist-invariant point the position task targets; the pose
-        mapper should use it as the rotation pivot so pure controller
-        rotations leave joints 1-3 at rest."""
+        """World position of the j4_anchor site at the most recent FK.
+
+        The site lives on the forearm (upstream of joint 4), so joints 4-6
+        cannot move it. The position sub-solve tracks this point.
+        """
         return self.data.site_xpos[self.j4_site_id].copy()
+
+    def lock_position_anchor(self, qpos: np.ndarray) -> None:
+        """Freeze the world-frame (j4 − EE) offset at `qpos`.
+
+        Call on clutch engage / re-anchor. `solve` then treats `target_pos`
+        as "EE + translation only": the implied j4 target is
+        `target_pos + offset`, which does not rotate when `target_quat`
+        does. Clear with `clear_position_anchor`.
+        """
+        self._fk(qpos)
+        ee = self.data.site_xpos[self.site_id]
+        j4 = self.data.site_xpos[self.j4_site_id]
+        self._pos_anchor_offset = (j4 - ee).copy()
+
+    def clear_position_anchor(self) -> None:
+        self._pos_anchor_offset = None
 
     def solve(
         self,
@@ -191,21 +229,24 @@ class DecoupledIKSolver:
         target_pos = np.asarray(target_pos, dtype=float).reshape(3)
         R_target = _quat_wxyz_to_R(target_quat_wxyz)
 
-        # ----- Step 1: FK at the seed; read the *current* (tool0 → j4)
-        # vector in tool0's local frame. Re-deriving this every tick (vs
-        # caching at rest-wrist) keeps the position-task math
-        # self-consistent with the wrist configuration we're actually at,
-        # so a re-anchor (engage / scale change / stale recovery) with
-        # target == current_ee produces pos_err = 0 exactly. -----
+        # ----- Step 1: position task at the wrist-invariant j4_anchor.
+        # Joints 1-3 only. Two ways to form the j4 target:
+        #   locked offset (teleop) — target_j4 = target_pos + (j4−EE)_engage.
+        #     target_pos is translation-only, so a quat change does not
+        #     move joints 1-3. Wrist rotation may drift the EE; we do
+        #     not chase that with the shoulder/elbow.
+        #   unlocked (self-test) — back-project through R_target so a
+        #     full EE pose still has a consistent j4 target.
         self._fk(qpos_seed)
-        current_tool0 = self.data.site_xpos[self.site_id].copy()
-        current_R_tool0 = self.data.site_xmat[self.site_id].reshape(3, 3).copy()
-        current_J4 = self.data.site_xpos[self.j4_site_id].copy()
-        ee_to_j4_in_tool0 = current_R_tool0.T @ (current_J4 - current_tool0)
-
-        # ----- Step 2: target J4 anchor in arm-base; pos_err for Newton step -----
-        target_J4 = target_pos + R_target @ ee_to_j4_in_tool0
-        pos_err = target_J4 - current_J4
+        current_ee = self.data.site_xpos[self.site_id].copy()
+        current_R = self.data.site_xmat[self.site_id].reshape(3, 3).copy()
+        current_j4 = self.data.site_xpos[self.j4_site_id].copy()
+        if self._pos_anchor_offset is not None:
+            target_j4 = target_pos + self._pos_anchor_offset
+        else:
+            ee_to_j4_in_tool = current_R.T @ (current_j4 - current_ee)
+            target_j4 = target_pos + R_target @ ee_to_j4_in_tool
+        pos_err = target_j4 - current_j4
 
         self.last_pos_err_norm = float(np.linalg.norm(pos_err))
 
@@ -307,17 +348,39 @@ class DecoupledIKSolver:
 
 # ---------- self-test ----------
 
-def _self_test() -> None:
-    """Round-trip: pick known qpos → FK → solve from that target → check."""
-    solver = DecoupledIKSolver(max_dq_per_joint=[0.05] * 6)
+def _self_test(profile: ArmProfile | str = DK1) -> None:
+    """Round-trip: pick known qpos → FK → solve from that target → check.
 
+    Parametrized by arm profile. Test poses are built relative to the
+    profile's rest pose and clamped into the arm's joint limits, so the
+    same checks exercise DK1 and YAM (and any future 6-DoF profile).
+    """
+    profile = get_profile(profile)
+    solver = DecoupledIKSolver(profile=profile, max_dq_per_joint=[0.05] * 6)
+    nq = profile.nq
+    lim = solver.joint_limits
+    qr = np.asarray(profile.q_rest, dtype=float)
+
+    def _clip6(q6: np.ndarray) -> np.ndarray:
+        return np.clip(np.asarray(q6, dtype=float), lim[:, 0], lim[:, 1])
+
+    def _seed_full(q6: np.ndarray) -> np.ndarray:
+        s = np.zeros(nq)
+        s[:6] = q6
+        return s
+
+    # Rest-relative poses (clamped into joint limits). The first equals the
+    # rest pose exactly; the rest exercise a capped Newton step from the
+    # rest seed.
+    rest_seed = _seed_full(qr)
     test_set = [
-        ("home elbow-up",   np.array([0.0, np.pi/2, np.pi/2, 0.0, 0.0, 0.0])),
-        ("slight rotation", np.array([0.2, np.pi/2, np.pi/2, 0.1, 0.1, 0.1])),
-        ("forward reach",   np.array([0.0, 1.0,    1.0,    0.0, 0.0, 0.0])),
-        ("yaw + pitch",     np.array([0.3, 1.4,    1.6,   -0.2, 0.3, 0.4])),
+        ("rest",            _clip6(qr)),
+        ("slight rotation", _clip6(qr + np.array([0.2, 0.0, 0.0, 0.1, 0.1, 0.1]))),
+        ("forward reach",   _clip6(qr + np.array([0.0, -0.3, -0.3, 0.0, 0.0, 0.0]))),
+        ("yaw + pitch",     _clip6(qr + np.array([0.3, 0.2, 0.3, -0.2, 0.3, 0.4]))),
     ]
 
+    print(f"profile: {profile.name}")
     print(f"{'pose':22s}  Δqpos  |  pos_err  |  rot_err_frob")
     print("-" * 70)
     for label, q in test_set:
@@ -327,13 +390,11 @@ def _self_test() -> None:
         target_quat = np.zeros(4)
         mujoco.mju_mat2Quat(target_quat, solver.data.site_xmat[solver.site_id])
 
-        # Seed with home pose (equals q only for the first case; the rest
-        # exercise a single capped Newton step from a distant seed).
-        seed = np.array([0.0, np.pi/2, np.pi/2, 0.0, 0.0, 0.0, 0.0, 0.0])
-        result = solver.solve(target_pos, target_quat, seed)
+        # Seed with the rest pose (equals q only for the first case; the
+        # rest exercise a single capped Newton step from a distant seed).
+        result = solver.solve(target_pos, target_quat, rest_seed.copy())
 
-        full_q = np.zeros(8)
-        full_q[:6] = result
+        full_q = _seed_full(result)
         solver._fk(full_q)
         actual_pos = solver.data.site_xpos[solver.site_id].copy()
         actual_R = solver.data.site_xmat[solver.site_id].reshape(3, 3)
@@ -346,27 +407,27 @@ def _self_test() -> None:
     # Boundary-handling smoke tests — all should return a valid 6-vector,
     # no None, no exception.
     print("\nboundary checks (target placed deliberately bad):")
-    seed = np.array([0.0, np.pi/2, np.pi/2, 0.0, 0.0, 0.0, 0.0, 0.0])
     far_pos = np.array([2.0, 0.0, 0.4])   # way past reach
-    out = solver.solve(far_pos, np.array([1.0, 0.0, 0.0, 0.0]), seed)
+    out = solver.solve(far_pos, np.array([1.0, 0.0, 0.0, 0.0]), rest_seed.copy())
     print(f"  far-out-of-reach: qpos6 finite={bool(np.all(np.isfinite(out)))}  "
-          f"|Δq|={float(np.linalg.norm(out - seed[:6])):.4f}")
-    # Force a near-gimbal target by setting θ5 near ±π/2.
-    q_gimbal = np.array([0.0, np.pi/2, np.pi/2, 0.0, np.pi/2 - 1e-4, 0.0])
+          f"|Δq|={float(np.linalg.norm(out - rest_seed[:6])):.4f}")
+    # Force a near-gimbal target by setting θ5 near its stop (±π/2).
+    q_gimbal = _clip6(np.concatenate([qr[:3], [0.0, np.pi/2 - 1e-4, 0.0]]))
     solver._fk(q_gimbal)
     g_pos = solver.data.site_xpos[solver.site_id].copy()
     g_quat = np.zeros(4)
     mujoco.mju_mat2Quat(g_quat, solver.data.site_xmat[solver.site_id])
-    out = solver.solve(g_pos, g_quat, seed)
+    out = solver.solve(g_pos, g_quat, rest_seed.copy())
     print(f"  wrist near gimbal: qpos6 finite={bool(np.all(np.isfinite(out)))}  "
           f"θ5={out[4]:.4f}")
 
     # Gimbal conditioning: a 1° twist of the target near θ5 = 88° must not
     # demand a large J4/J6 step. The closed-form Euler extraction this
     # solver replaced demanded ~27° here; the damped wrist stays bounded.
-    raw = DecoupledIKSolver()   # no Δq cap — observe the raw step
-    q88 = np.array([0.2, 1.4, 1.6, 0.3, np.radians(88.0), 0.2, 0.0, 0.0])
-    pos88, quat88 = raw.fk(q88)
+    raw = DecoupledIKSolver(profile=profile)   # no Δq cap — observe raw step
+    q88 = _clip6(np.concatenate([qr[:3], [0.3, np.radians(88.0), 0.2]]))
+    q88f = _seed_full(q88)
+    pos88, quat88 = raw.fk(q88f)
     R88 = _quat_wxyz_to_R(quat88)
     worst = 0.0
     for axis in np.eye(3):
@@ -378,7 +439,7 @@ def _self_test() -> None:
             R_t = R88 @ (np.eye(3) + np.sin(ang) * K + (1 - np.cos(ang)) * (K @ K))
             q_t = np.zeros(4)
             mujoco.mju_mat2Quat(q_t, np.ascontiguousarray(R_t).ravel())
-            o = raw.solve(pos88, q_t, q88)
+            o = raw.solve(pos88, q_t, q88f)
             worst = max(worst, abs(o[3] - q88[3]), abs(o[5] - q88[5]))
     ok = worst < np.radians(5.0)
     print(f"  gimbal conditioning @θ5=88°: worst J4/J6 step for 1° twist = "
@@ -388,12 +449,12 @@ def _self_test() -> None:
     # Convergence: iterating the differential wrist on a fixed reachable
     # target must drive the orientation error to ~zero (the closed form
     # was exact in one step; the damped step must get there iteratively).
-    q_t = np.array([0.3, 1.4, 1.6, -0.2, 0.3, 0.4])
-    raw._fk(q_t)
+    q_t6 = _clip6(qr + np.array([0.3, 0.2, 0.3, -0.2, 0.3, 0.4]))
+    raw._fk(_seed_full(q_t6))
     t_pos = raw.data.site_xpos[raw.site_id].copy()
     t_quat = np.zeros(4)
     mujoco.mju_mat2Quat(t_quat, raw.data.site_xmat[raw.site_id])
-    cur = np.array([0.0, np.pi/2, np.pi/2, 0.0, 0.0, 0.0, 0.0, 0.0])
+    cur = rest_seed.copy()
     for _ in range(100):
         cur[:6] = raw.solve(t_pos, t_quat, cur)
     _, q_reached = raw.fk(cur)
@@ -411,7 +472,7 @@ def _self_test() -> None:
     # bang-bang oscillation seen on hardware when the operator twists far
     # past the θ5 stop and keeps going (near 180° the shortest-way error
     # direction flips under tiny jitter).
-    q0 = np.array([0.0, np.pi/2, np.pi/2, 0.0, 0.3, 0.0, 0.0, 0.0])
+    q0 = _seed_full(_clip6(np.concatenate([qr[:3], [0.0, 0.3, 0.0]])))
     p0, quat0 = raw.fk(q0)
     R0 = _quat_wxyz_to_R(quat0)
 
@@ -433,6 +494,24 @@ def _self_test() -> None:
           f"tracks@100°={tracks}  [{'ok' if ok else 'FAIL'}]")
     assert ok, "antipode gate broken (wrist should park at 150°, track at 100°)"
 
+    # Locked-anchor decoupling: a pure orientation demand must not move
+    # joints 1-3 (the bug teleop hit when the position task chased EE).
+    raw.lock_position_anchor(q0)
+    out_ori = raw.solve(p0, _twisted_target(40.0), q0)
+    dq123 = float(np.linalg.norm(out_ori[:3] - q0[:3]))
+    dq456 = float(np.linalg.norm(out_ori[3:] - q0[3:6]))
+    ok = dq123 < 1e-4 and dq456 > 1e-3
+    print(f"  locked-anchor ori-only: |Δq123|={dq123:.2e}  |Δq456|={dq456:.4f}  "
+          f"[{'ok' if ok else 'FAIL'}]")
+    assert ok, "orientation target moved joints 1-3 — position lock broken"
+    raw.clear_position_anchor()
+
 
 if __name__ == "__main__":
-    _self_test()
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Decoupled IK self-test.")
+    ap.add_argument("--robot", default="dk1", choices=sorted(PROFILES),
+                    help="arm profile to test (default: dk1)")
+    _args = ap.parse_args()
+    _self_test(_args.robot)
