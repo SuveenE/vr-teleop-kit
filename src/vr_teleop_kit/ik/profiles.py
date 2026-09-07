@@ -137,12 +137,15 @@ YAM = ArmProfile(
     # the fingertips. Already present -> parent_body=None (no construction).
     # Its axis convention is irrelevant: the pose mapping is clutch-relative.
     tool_site=SiteSpec(name="grasp_site"),
-    # Joint 4 origin in link_3 frame: (-0.245, -0.06, 0), magnitude 0.2522 m;
-    # unit dir (-0.9714, -0.2379, 0); +10 cm -> anchor (-0.3421, -0.0838, 0).
+    # Joint 4 origin in link_3 (see yam.xml link_4 pos). Position IK tracks
+    # this point — same idea as gello's joint4_site — so joints 4-6 cannot
+    # move the position task. Do NOT copy DK1's "+10 cm past joint 4";
+    # YAM's J5/J6 are offset from J4 and that extra 10 cm is not a wrist
+    # center.
     anchor_site=SiteSpec(
         name="j4_anchor",
         parent_body="link_3",
-        pos=(-0.3421, -0.0838, 0.0),
+        pos=(-0.245, -0.06, 0.0),
     ),
     # YAM's `home` keyframe (qpos[:6]).
     q_rest=(0.0, 1.047, 1.047, 0.0, 0.0, 0.0),

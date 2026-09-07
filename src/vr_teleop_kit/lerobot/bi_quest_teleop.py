@@ -22,7 +22,7 @@ Standard LeRobot-style loop:
 Per-tick pipeline inside `_update_arm`:
 
   1. Staleness gate — if no `xr_frame` for > XR_FRAME_STALE_TIMEOUT_S,
-     mark `needs_reanchor` and skip the tick. On the first fresh tick
+     mark `needs_reanchor` and skip the tickx. On the first fresh tick
      after recovery, the engage frame is silently re-captured so the
      delta-since-engage restarts at zero (no catch-up motion).
   2. EMA pose filter — smooths sub-tick WebXR jitter on the controller
@@ -33,8 +33,8 @@ Per-tick pipeline inside `_update_arm`:
      under the new scale; on the reach-limited incremental path it simply
      realigns hand↔EE correspondence.
   4. Clutch edges — rising → `_anchor_mapper` (captures controller
-     pose, EE pose, J4 anchor as rotation pivot, applies yaw
-     correction); falling → mapper.disengage().
+     pose and EE pose, in-place rotation, applies yaw correction);
+     falling → mapper.disengage().
   5. Yaw correction — R_engage = R_CALIB · R_y(-yaw_now). R_CALIB is a
      fixed body→arm-base rotation; the runtime yaw_now subtraction
      keeps "controller forward" = "arm forward" wherever the operator
@@ -113,6 +113,13 @@ NQ = 8  # arm (6) + 2 gripper-finger sliders
 # "buffer-burst → catch-up motion" failure mode when the WS connection
 # (typically the cloudflared tunnel) stalls and then floods.
 XR_FRAME_STALE_TIMEOUT_S = 0.2
+# One-frame Quest tracking glitches teleport the grip by tens of cm / tens
+# of degrees. The mapper would treat that as a real command (up to the
+# 25 cm / 34° reach limits) and the arm "jumps". Anything bigger than a
+# fast hand motion between two XR frames (~72 Hz) is rejected and the
+# clutch is re-anchored so there is no catch-up.
+CTRL_JUMP_POS_M = 0.10
+CTRL_JUMP_ROT_RAD = 0.8
 
 # DK1 gripper prismatic range, kept as module constants for back-compat.
 # The per-arm values now live on the arm profile (see ik/profiles.py);
@@ -271,6 +278,10 @@ class BiQuestTeleoperatorConfig(TeleoperatorConfig):
     # still engaged, the engage frame is re-anchored at the rest pose so
     # the operator's hand motion resumes with zero delta — no jump.
     rest_ramp_duration_s: float = 2.0
+    # yam_ik (only used when robot="yam"): end-effector registry name and
+    # the package's speed tuner (scales vmax/wmax/joint vel together).
+    yam_ik_end_effector: str = "yam_gripper"
+    yam_ik_speed: float = 0.5
 
 
 class BiQuestTeleoperator(Teleoperator):
@@ -314,27 +325,48 @@ class BiQuestTeleoperator(Teleoperator):
             if q.shape != (ARM_DOFS,):
                 raise ValueError(f"rest_qpos_{hand} must have {ARM_DOFS} values, got shape {q.shape}")
 
+        self._use_yam_ik = self._profile.name == "yam"
+        if self._use_yam_ik:
+            import yam_ik
+            from ..ik.yam_ik_bridge import YamIkArm
+            # Raw controller poses — EMA here is extra latency on a path
+            # that already snaps the IK target 1:1.
+            self.config.pose_filter_alpha = 1.0
+            logger.info(
+                "YAM IK: yam_ik.ArmController from %s (ee=%s, stock guards)",
+                yam_ik.__file__, config.yam_ik_end_effector,
+            )
         self._arms: dict[str, dict] = {}
         for hand in ("left", "right"):
             q_rest = rest_qpos[hand]
             qpos_init = np.zeros(NQ)
             qpos_init[:ARM_DOFS] = q_rest
-            arm_solver = DecoupledIKSolver(
-                profile=self._profile,
-                model_path=config.urdf_path or None,
-                lam_pos=config.lam,
-                lam0=config.lam0,
-                w0=config.w0,  # None -> the profile's w0
-                mu=config.mu,
-                lam_rot=config.lam_rot,
-                lam0_rot=config.lam0_rot,
-                w0_rot=config.w0_rot,
-                rot_err_hold=config.rot_err_hold,
-                q_rest=q_rest.copy(),
-                max_dq_per_joint=config.max_dq_per_joint,
-            )
+            if self._use_yam_ik:
+                arm_solver = YamIkArm(
+                    q_rest,
+                    scale=config.scale_translation,
+                    rot_scale=config.scale_rotation,
+                    speed=config.yam_ik_speed,
+                    end_effector=config.yam_ik_end_effector,
+                )
+            else:
+                arm_solver = DecoupledIKSolver(
+                    profile=self._profile,
+                    model_path=config.urdf_path or None,
+                    lam_pos=config.lam,
+                    lam0=config.lam0,
+                    w0=config.w0,  # None -> the profile's w0
+                    mu=config.mu,
+                    lam_rot=config.lam_rot,
+                    lam0_rot=config.lam0_rot,
+                    w0_rot=config.w0_rot,
+                    rot_err_hold=config.rot_err_hold,
+                    q_rest=q_rest.copy(),
+                    max_dq_per_joint=config.max_dq_per_joint,
+                )
             self._arms[hand] = {
                 "solver": arm_solver,
+                "use_yam_ik": self._use_yam_ik,
                 "mapper": ClutchPoseMapper(
                     R=self._r_calib.copy(),
                     scale=config.scale_translation,
@@ -360,6 +392,9 @@ class BiQuestTeleoperator(Teleoperator):
                 "needs_reanchor": False,  # set during stale → re-anchor on recovery
                 "pos_filt": None,  # EMA-smoothed controller position
                 "quat_filt": None,  # EMA-smoothed controller orientation (wxyz)
+                "last_raw_pos": None,  # last accepted raw controller pos (jump gate)
+                "last_raw_quat": None,
+                "last_ik_t": None,
                 # Per-arm "go home" ramp (thumbstick-click trigger). While
                 # `ramp_active`, qpos[:6] is linearly interpolated from
                 # `ramp_start_q` toward `ramp_target_q` over
@@ -459,6 +494,9 @@ class BiQuestTeleoperator(Teleoperator):
         if not self._ws_connected.wait(timeout=self.config.connect_timeout_s):
             raise RuntimeError(f"BiQuestTeleoperator: timed out connecting to {self.config.ws_url}")
         logger.info("BiQuestTeleoperator connected to %s", self.config.ws_url)
+        # Push the rest/home qpos so the viewer is not stuck at MJCF zeros
+        # (folded) while we wait for the first xr_frame.
+        self.publish_state()
 
     def disconnect(self) -> None:
         if self._ws_stop is not None:
@@ -473,6 +511,44 @@ class BiQuestTeleoperator(Teleoperator):
             self._ws_thread.join(timeout=2.0)
         self._ws_connected.clear()
         logger.debug("BiQuestTeleoperator disconnected")
+
+    def yam_ik_controller(self, hand: str):
+        """Live ``yam_ik.ArmController`` for this hand, or ``None``.
+
+        The yam-ik MuJoCo viewer must attach to this instance's ``model`` /
+        ``configuration.data`` and only ``sync`` — never ``mj_step``. See
+        ``yam-ik/examples/04_mujoco_viewer.py``.
+        """
+        arm = self._arms.get(hand)
+        if not arm or not arm.get("use_yam_ik"):
+            return None
+        return arm["solver"].ctrl
+
+    def pin_yam_viewer_home(self, hand: str) -> None:
+        """Snap the live ArmController (and the viewer's reset pose) to rest q.
+
+        Used after ``launch_passive``, which can rewrite ``data.qpos`` from
+        compiled zeros. No slew / scripted reach.
+        """
+        ctrl = self.yam_ik_controller(hand)
+        if ctrl is None:
+            return
+        arm = self._arms[hand]
+        arm["solver"].set_q(arm["qpos"][:ARM_DOFS])
+        self.sync_yam_viewer(hand)
+
+    def sync_yam_viewer(self, hand: str) -> None:
+        """Push gripper joints + the IK target mocap into the yam-ik model."""
+        ctrl = self.yam_ik_controller(hand)
+        if ctrl is None:
+            return
+        arm = self._arms[hand]
+        fingers = arm["qpos"][ARM_DOFS:ARM_DOFS + 2]
+        try:
+            ctrl.set_effector_joints(fingers)
+        except ValueError:
+            pass
+        ctrl.sync_mocap()
 
     def send_feedback(self, feedback: dict) -> None:
         """Push runtime feedback from the orchestrator (a rollout loop or
@@ -695,6 +771,8 @@ class BiQuestTeleoperator(Teleoperator):
                 arm["last_grip"] = False
                 arm["pos_filt"] = None
                 arm["quat_filt"] = None
+                arm["last_raw_pos"] = None
+                arm["last_raw_quat"] = None
                 arm["needs_reanchor"] = False
 
     def get_action(self) -> dict[str, float]:
@@ -719,8 +797,11 @@ class BiQuestTeleoperator(Teleoperator):
             xr = self._latest_xr_frame
             last_frame_time = self._last_xr_frame_time
 
-        # No xr_frame yet — caller gets the home pose.
+        # No xr_frame yet — hold (and publish) the rest/home pose so the
+        # viewer is not left on the MJCF default (YAM: folded zeros).
         if xr is None:
+            if self.config.publish_ik_state and self._ws is not None and self._ws_loop is not None:
+                self._publish_ik_state_async()
             return self._build_action()
 
         gap_s = time.time() - last_frame_time
@@ -758,26 +839,54 @@ class BiQuestTeleoperator(Teleoperator):
         state. Used by every re-anchor path — rising-edge engage,
         stale-recovery, precision-scale toggle, rest-ramp completion —
         same math, different log label."""
-        ee_pos, ee_quat = arm["solver"].fk(arm["qpos"])
-        j4_pos = arm["solver"].j4_anchor_xpos()
         if yaw_now is not None:
             R_engage = self._r_calib @ _R_y(-yaw_now)
-            arm["mapper"].set_R(R_engage)
-        arm["mapper"].engage(pos, quat_wxyz, ee_pos, ee_quat, pivot_armbase=j4_pos)
+        else:
+            R_engage = self._r_calib
+        if arm.get("use_yam_ik"):
+            # yam_ik owns clutch-relative mapping (PoseMap.calibrate) and
+            # the split QP. Re-zero against the current arm + controller.
+            scale_factor = self.config.precision_factor if arm["last_precision"] else 1.0
+            arm["solver"].set_q(arm["qpos"][:ARM_DOFS])
+            arm["solver"].set_R(R_engage)
+            arm["solver"].set_scale(
+                self.config.scale_translation * scale_factor,
+                self.config.scale_rotation * scale_factor,
+            )
+            arm["solver"].calibrate(pos, quat_wxyz)
+            arm["last_ik_t"] = None
+            arm["engaged"] = True
+            logger.debug("%s clutch %s  yam_ik calibrate  yaw_now=%s",
+                         hand, label,
+                         f"{np.degrees(yaw_now):.1f}°" if yaw_now is not None else "—")
+            return
+        ee_pos, ee_quat = arm["solver"].fk(arm["qpos"])
+        arm["mapper"].set_R(R_engage)
+        # Translation-only EE target (no j4 pivot) + frozen (j4−EE) offset
+        # in the solver: a controller twist changes target_quat only, and
+        # joints 1-3 do not chase the EE swing that wrist motion produces.
+        arm["solver"].lock_position_anchor(arm["qpos"])
+        arm["mapper"].engage(pos, quat_wxyz, ee_pos, ee_quat, pivot_armbase=None)
         arm["engaged"] = True
         logger.debug(
-            "%s clutch %s  ee_pos=%s  j4_pos=%s  yaw_now=%s",
+            "%s clutch %s  ee_pos=%s  yaw_now=%s",
             hand,
             label,
             ee_pos.round(3),
-            j4_pos.round(3) if j4_pos is not None else "—",
             f"{np.degrees(yaw_now):.1f}°" if yaw_now is not None else "—",
         )
 
     def _update_arm(self, hand: str, ctrl: dict | None, yaw_now: float | None, gap_s: float) -> None:
-        if ctrl is None:
-            return
         arm = self._arms[hand]
+        # Controller dropped out of this xr_frame (tracking loss). Hold
+        # the arm and re-anchor when it returns so we don't integrate the
+        # reacquire teleport as a motion command.
+        if ctrl is None:
+            if arm["engaged"] and not arm["needs_reanchor"]:
+                arm["needs_reanchor"] = True
+                logger.warning("%s controller missing from xr_frame — pausing", hand)
+            arm["haptic"] *= 0.6
+            return
 
         # Staleness gate. If the WS hasn't delivered an xr_frame recently,
         # the controller pose in `ctrl` is from before the gap. Skip the
@@ -794,6 +903,30 @@ class BiQuestTeleoperator(Teleoperator):
         pos_raw = np.asarray(ctrl["position"], dtype=float)
         ox, oy, oz, ow = ctrl["orientation"]  # WebXR sends xyzw
         quat_raw = np.array([ow, ox, oy, oz])
+        qn = float(np.linalg.norm(quat_raw))
+        if qn > 1e-9:
+            quat_raw = quat_raw / qn
+
+        prev_p = arm["last_raw_pos"]
+        prev_q = arm["last_raw_quat"]
+        if prev_p is not None and prev_q is not None:
+            dp = float(np.linalg.norm(pos_raw - prev_p))
+            dtheta = float(2.0 * np.arccos(np.clip(abs(float(np.dot(prev_q, quat_raw))), 0.0, 1.0)))
+            if dp > CTRL_JUMP_POS_M or dtheta > CTRL_JUMP_ROT_RAD:
+                logger.warning(
+                    "%s controller jump (%.1f cm, %.0f°) — holding",
+                    hand, dp * 100.0, np.degrees(dtheta),
+                )
+                if arm["engaged"]:
+                    arm["needs_reanchor"] = True
+                arm["pos_filt"] = None
+                arm["quat_filt"] = None
+                arm["last_raw_pos"] = pos_raw.copy()
+                arm["last_raw_quat"] = quat_raw.copy()
+                arm["haptic"] *= 0.6
+                return
+        arm["last_raw_pos"] = pos_raw.copy()
+        arm["last_raw_quat"] = quat_raw.copy()
 
         # EMA smoothing on the controller pose. First tick after init /
         # disengage / stale: copy raw so we don't start lerping toward an
@@ -827,17 +960,25 @@ class BiQuestTeleoperator(Teleoperator):
         )
         if rest_btn and not arm["last_rest_button"] and not arm["ramp_active"]:
             target = self.config.rest_qpos_left if hand == "left" else self.config.rest_qpos_right
-            arm["ramp_start_q"] = arm["qpos"][:ARM_DOFS].copy()
-            arm["ramp_target_q"] = np.asarray(target, dtype=float)
-            arm["ramp_start_t"] = time.perf_counter()
-            arm["ramp_active"] = True
-            logger.debug(
-                "%s rest-ramp START (duration=%.2fs, target=%s, engaged=%s)",
-                hand,
-                self.config.rest_ramp_duration_s,
-                arm["ramp_target_q"].round(3),
-                arm["engaged"],
-            )
+            if arm.get("use_yam_ik"):
+                # Instant home — no 2 s interpolation.
+                arm["qpos"][:ARM_DOFS] = np.asarray(target, dtype=float)
+                arm["solver"].set_q(arm["qpos"][:ARM_DOFS])
+                if arm["engaged"]:
+                    self._anchor_mapper(hand, arm, pos, quat_wxyz, yaw_now, "HOME")
+                logger.debug("%s yam home snap (engaged=%s)", hand, arm["engaged"])
+            else:
+                arm["ramp_start_q"] = arm["qpos"][:ARM_DOFS].copy()
+                arm["ramp_target_q"] = np.asarray(target, dtype=float)
+                arm["ramp_start_t"] = time.perf_counter()
+                arm["ramp_active"] = True
+                logger.debug(
+                    "%s rest-ramp START (duration=%.2fs, target=%s, engaged=%s)",
+                    hand,
+                    self.config.rest_ramp_duration_s,
+                    arm["ramp_target_q"].round(3),
+                    arm["engaged"],
+                )
         arm["last_rest_button"] = rest_btn
         # NB: `arm["trigger"]` and the gripper qpos are intentionally NOT
         # updated unconditionally — that lives in the engaged-only block
@@ -861,6 +1002,11 @@ class BiQuestTeleoperator(Teleoperator):
         arm["mapper"].scale_rotation = self.config.scale_rotation * scale_factor
         arm["mapper"].rot_reach_limit = self.config.rot_reach_limit
         arm["mapper"].pos_reach_limit = self.config.pos_reach_limit
+        if arm.get("use_yam_ik"):
+            arm["solver"].set_scale(
+                self.config.scale_translation * scale_factor,
+                self.config.scale_rotation * scale_factor,
+            )
 
         # Recovery: if we were engaged through a stale window and the operator
         # is still holding the grip, silently re-anchor the engage frame at
@@ -875,11 +1021,14 @@ class BiQuestTeleoperator(Teleoperator):
             self._anchor_mapper(hand, arm, pos, quat_wxyz, yaw_now, "ENGAGE")
         elif not grip and arm["last_grip"]:
             arm["mapper"].disengage()
+            arm["solver"].clear_position_anchor()
             arm["engaged"] = False
             # Drop the pose filter on release so the next engage captures
             # the operator's fresh pose without lerp-lag from old state.
             arm["pos_filt"] = None
             arm["quat_filt"] = None
+            arm["last_raw_pos"] = None
+            arm["last_raw_quat"] = None
             logger.debug("%s clutch RELEASE", hand)
         arm["last_grip"] = grip
 
@@ -902,6 +1051,8 @@ class BiQuestTeleoperator(Teleoperator):
             elapsed = time.perf_counter() - arm["ramp_start_t"]
             t = min(1.0, elapsed / duration)
             arm["qpos"][:ARM_DOFS] = arm["ramp_start_q"] + t * (arm["ramp_target_q"] - arm["ramp_start_q"])
+            if arm.get("use_yam_ik"):
+                arm["solver"].set_q(arm["qpos"][:ARM_DOFS])
             if t >= 1.0:
                 arm["ramp_active"] = False
                 if arm["engaged"]:
@@ -915,8 +1066,28 @@ class BiQuestTeleoperator(Teleoperator):
             return
 
         # If engaged, drive arm IK toward the controller-relative target.
-        # The current EE pose enables the mapper's reach limits (FK at the
-        # last commanded qpos; solve() re-runs FK at the seed anyway).
+        if arm.get("use_yam_ik"):
+            if not arm["engaged"]:
+                arm["haptic"] *= 0.6
+                return
+            now = time.perf_counter()
+            last_t = arm.get("last_ik_t")
+            dt = (now - last_t) if last_t is not None else (1.0 / 200.0)
+            arm["last_ik_t"] = now
+            arm["qpos"][:ARM_DOFS] = arm["solver"].step(pos, quat_wxyz, dt)
+            pressure = float(getattr(arm["solver"], "last_limit_pressure", 0.0))
+            pos_err = float(getattr(arm["solver"], "last_pos_err_norm", 0.0))
+            singular = float(getattr(arm["solver"], "last_singularity_proximity", 0.0))
+            gimbal = float(getattr(arm["solver"], "last_wrist_gimbal_proximity", 0.0))
+            i_limit = min(1.0, max(0.0, (pressure - 0.05) / 0.25))
+            i_reach = min(1.0, max(0.0, (pos_err - 0.03) / 0.10))
+            i_singular = max(0.0, singular)
+            i_gimbal = min(1.0, max(0.0, (gimbal - 0.5) / 0.5))
+            raw_intensity = max(i_limit, i_reach, i_singular, i_gimbal)
+            arm["haptic"] = 0.6 * arm["haptic"] + 0.4 * raw_intensity
+            return
+
+        # DK1 path: mapper reach limits + DecoupledIKSolver.
         ee_pos_now, ee_quat_now = arm["solver"].fk(arm["qpos"])
         out = arm["mapper"].target(pos, quat_wxyz, ee_pos_now, ee_quat_now)
         if out is not None:
@@ -1060,6 +1231,9 @@ class BiQuestTeleoperator(Teleoperator):
                         "config_update: %s=%.3f out of range [%.2f, %.2f]; clamping", key, v, lo, hi
                     )
                     v = max(lo, min(hi, v))
+                # YAM snaps 1:1 — do not let the web snapshot re-enable EMA lag.
+                if key == "pose_filter_alpha" and self._use_yam_ik:
+                    continue
                 setattr(self.config, key, v)
                 applied[key] = v
             # Side-effect for either group Δq cap: rebuild the 6-vector

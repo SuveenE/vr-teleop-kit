@@ -1,23 +1,16 @@
 """Pure-simulation VR teleop — no hardware follower.
 
-Runs `BiQuestTeleoperator` against the Quest pose stream and publishes
-`ik_state` back to the relay so `tools/viewer_client.py` can render the
-resulting qpos in mujoco. Same IK pipeline as `teleop_bi_dk1.py` minus
-the BiDK1Follower / port handling — useful for testing IK behavior
-without needing the physical robot powered up.
+Runs `BiQuestTeleoperator` against the Quest pose stream. For YAM this
+opens yam-ik's MuJoCo viewer on the live `ArmController` — the same
+`launch_passive` + `sync` loop as `yam-ik/examples/04_mujoco_viewer.py`.
+The controller owns `qpos`; the window only redraws. Do not `mj_step`.
 
-Quick test workflow (no robot needed; DK1_URDF must point at the URDF):
+DK1 still publishes `ik_state` for `tools/viewer_client.py`.
+
+Quick test workflow:
   1. Relay server up:        vr-teleop-relay
-     (USB via `adb reverse` or LAN HTTPS — see the README)
-  2. Mujoco viewer up:       python tools/viewer_client.py
-  3. This pure-sim loop:     python examples/pure_sim.py
-  4. Quest browser → http://localhost:8443/ (USB) or
-     https://<workstation-lan-ip>:8443/ (LAN) → Start Teleop →
-     squeeze a grip, watch the arm move in the mujoco viewer.
-
-Both arms are broadcast in every `ik_state` (`left_qpos` / `right_qpos`);
-the viewer renders one arm per instance — default right, pass
-`--arm left` (or run a second instance) for the left.
+  2. This loop:              python examples/pure_sim.py --robot yam
+  3. Quest browser → http://localhost:8443/ → Start Teleop → grip.
 """
 
 from __future__ import annotations
@@ -25,8 +18,6 @@ from __future__ import annotations
 import argparse
 import logging
 import time
-
-import numpy as np
 
 from vr_teleop_kit.lerobot.bi_quest_teleop import (
     BiQuestTeleoperator,
@@ -52,8 +43,14 @@ def main() -> None:
     ap.add_argument("--id", default="vr-teleop-sim",
                     help="teleop id stamped into ik_state broadcasts; pair with "
                          "viewer_client --from-id to run several sims side by side")
+    ap.add_argument("--arm", choices=("left", "right"), default="right",
+                    help="which yam-ik ArmController the MuJoCo viewer attaches to")
+    ap.add_argument("--viewer", action=argparse.BooleanOptionalAction, default=None,
+                    help="Open yam-ik's mujoco viewer on the live ArmController "
+                         "(sync only, no mj_step). Default on for --robot yam.")
     add_ik_cli_args(ap)
     args = ap.parse_args()
+    use_viewer = args.viewer if args.viewer is not None else (args.robot == "yam")
 
     init_logging()
     logger = logging.getLogger(__name__)
@@ -70,6 +67,7 @@ def main() -> None:
     logger.info("robot        : %s", args.robot)
     logger.info("ws_url       : %s", args.ws_url)
     logger.info("freq         : %d Hz", args.freq)
+    logger.info("viewer       : %s (%s)", use_viewer, args.arm)
     logger.info("rest         : left=%s  right=%s",
                 [round(x, 3) for x in rest_left],
                 [round(x, 3) for x in rest_right])
@@ -87,15 +85,46 @@ def main() -> None:
     ))
 
     teleop.connect()
+
+    viewer = None
+    ctrl = teleop.yam_ik_controller(args.arm) if use_viewer else None
+    if use_viewer:
+        if ctrl is None:
+            raise SystemExit(
+                "--viewer needs --robot yam (yam_ik.ArmController). "
+                "For DK1 use tools/viewer_client.py."
+            )
+        try:
+            import mujoco.viewer
+            # Same construction as yam-ik/examples/04_mujoco_viewer.py.
+            viewer = mujoco.viewer.launch_passive(
+                model=ctrl.model, data=ctrl.configuration.data
+            )
+        except Exception as exc:
+            teleop.disconnect()
+            raise SystemExit(f"could not open yam-ik mujoco viewer ({exc})") from exc
+        # 04_mujoco_viewer starts folded at zeros then eases to a working
+        # pose for 3 s. Re-apply home after launch so the window cannot
+        # pick up compiled qpos0 (all zeros) or that scripted reach.
+        teleop.pin_yam_viewer_home(args.arm)
+        viewer.sync()
+        logger.info(
+            "yam-ik viewer at home %s — no rest-zero, no slow reach",
+            [round(x, 3) for x in (rest_right if args.arm == "right" else rest_left)],
+        )
+
     logger.info("pure-sim loop running at %d Hz — Ctrl-C to stop", args.freq)
 
     period = 1.0 / args.freq
     next_tick = time.perf_counter()
     try:
         while True:
-            # get_action() drives one IK tick and (with publish_ik_state=True)
-            # broadcasts the resulting qpos back to the relay for the viewer.
+            if viewer is not None and not viewer.is_running():
+                break
             teleop.get_action()
+            if ctrl is not None:
+                teleop.sync_yam_viewer(args.arm)
+                viewer.sync()
             next_tick += period
             sleep_for = next_tick - time.perf_counter()
             if sleep_for > 0:
@@ -105,6 +134,10 @@ def main() -> None:
     except KeyboardInterrupt:
         logger.info("interrupted")
     finally:
+        if viewer is not None:
+            viewer.close()
+        if ctrl is not None:
+            ctrl.close()
         teleop.disconnect()
 
 

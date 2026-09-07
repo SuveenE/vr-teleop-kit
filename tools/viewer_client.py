@@ -80,11 +80,17 @@ from vr_teleop_kit.ik.profiles import get_profile  # noqa: E402
 DEFAULT_URL = "ws://127.0.0.1:8443/ws"
 
 
-def _apply_qpos(data, qpos, dst: slice) -> None:
-    """Write up to `dst`'s width of `qpos` into data.qpos[dst]."""
+def _apply_qpos(model, data, qpos, dst: slice) -> None:
+    """Write qpos into data, clipped to each hinge's MJCF range."""
     width = dst.stop - dst.start
     n = min(len(qpos), width)
-    data.qpos[dst.start : dst.start + n] = qpos[:n]
+    vals = np.asarray(qpos[:n], dtype=float)
+    for j in range(model.njnt):
+        adr = int(model.jnt_qposadr[j])
+        if dst.start <= adr < dst.start + n and int(model.jnt_limited[j]):
+            lo, hi = model.jnt_range[j]
+            vals[adr - dst.start] = min(hi, max(lo, float(vals[adr - dst.start])))
+    data.qpos[dst.start : dst.start + n] = vals
 
 
 async def consume(
@@ -123,10 +129,10 @@ async def consume(
             lq = msg.get("left_qpos")
             rq = msg.get("right_qpos")
             if lq and len(lq) >= 6:
-                _apply_qpos(data, lq, left)
+                _apply_qpos(model, data, lq, left)
                 updated = True
             if rq and len(rq) >= 6:
-                _apply_qpos(data, rq, right)
+                _apply_qpos(model, data, rq, right)
                 updated = True
         else:
             # Prefer the per-arm key; fall back to the legacy compat field
@@ -134,7 +140,7 @@ async def consume(
             # for older clients). 6 = arm only, 8 = arm + gripper sliders.
             qpos = msg.get(qpos_key) or msg.get("qpos")
             if qpos and len(qpos) >= 6:
-                _apply_qpos(data, qpos, slice(0, model.nq))
+                _apply_qpos(model, data, qpos, slice(0, model.nq))
                 updated = True
 
         if updated:
@@ -206,16 +212,22 @@ def main() -> None:
     if args.bimanual:
         model, data = build_bimanual_model(profile, args.model_path, args.base_offset)
         slices = bimanual_qpos_slices(profile)
-        # Start both arms at the rest pose.
         data.qpos[:] = 0
+        model.qpos0[:] = 0
         for sl in slices:
             data.qpos[sl.start : sl.start + len(q_rest)] = q_rest
+            model.qpos0[sl.start : sl.start + len(q_rest)] = q_rest
     else:
         model, data = build_model(profile, args.model_path)
         slices = None
-        # Start at rest pose so the viewer shows something before ik_state.
         data.qpos[:] = 0
+        model.qpos0[:] = 0
         data.qpos[: len(q_rest)] = q_rest
+        model.qpos0[: len(q_rest)] = q_rest
+        hid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "home")
+        if hid >= 0:
+            mujoco.mj_resetDataKeyframe(model, data, hid)
+            model.qpos0[:] = data.qpos
     mujoco.mj_forward(model, data)
 
     with mujoco.viewer.launch_passive(model, data) as viewer:

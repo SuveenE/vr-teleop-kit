@@ -168,6 +168,11 @@ class DecoupledIKSolver:
         self.last_pos_err_norm: float = 0.0
         self.last_singularity_proximity: float = 0.0
         self.last_wrist_gimbal_proximity: float = 0.0
+        # Frozen world-frame (j4 − EE) captured on clutch engage. While set,
+        # the position task is "move j4 by the controller translation"
+        # and ignores target orientation — so a wrist twist cannot move
+        # joints 1-3. None = full-pose back-projection (self-test / FK).
+        self._pos_anchor_offset: np.ndarray | None = None
 
     def _fk(self, qpos: np.ndarray) -> None:
         """Run kinematics + comPos (required for the site Jacobians in solve())."""
@@ -185,11 +190,28 @@ class DecoupledIKSolver:
         return pos, quat
 
     def j4_anchor_xpos(self) -> np.ndarray:
-        """World position of the j4_anchor site at the most recent FK. This
-        is the wrist-invariant point the position task targets; the pose
-        mapper should use it as the rotation pivot so pure controller
-        rotations leave joints 1-3 at rest."""
+        """World position of the j4_anchor site at the most recent FK.
+
+        The site lives on the forearm (upstream of joint 4), so joints 4-6
+        cannot move it. The position sub-solve tracks this point.
+        """
         return self.data.site_xpos[self.j4_site_id].copy()
+
+    def lock_position_anchor(self, qpos: np.ndarray) -> None:
+        """Freeze the world-frame (j4 − EE) offset at `qpos`.
+
+        Call on clutch engage / re-anchor. `solve` then treats `target_pos`
+        as "EE + translation only": the implied j4 target is
+        `target_pos + offset`, which does not rotate when `target_quat`
+        does. Clear with `clear_position_anchor`.
+        """
+        self._fk(qpos)
+        ee = self.data.site_xpos[self.site_id]
+        j4 = self.data.site_xpos[self.j4_site_id]
+        self._pos_anchor_offset = (j4 - ee).copy()
+
+    def clear_position_anchor(self) -> None:
+        self._pos_anchor_offset = None
 
     def solve(
         self,
@@ -207,21 +229,24 @@ class DecoupledIKSolver:
         target_pos = np.asarray(target_pos, dtype=float).reshape(3)
         R_target = _quat_wxyz_to_R(target_quat_wxyz)
 
-        # ----- Step 1: FK at the seed; read the *current* (tool0 → j4)
-        # vector in tool0's local frame. Re-deriving this every tick (vs
-        # caching at rest-wrist) keeps the position-task math
-        # self-consistent with the wrist configuration we're actually at,
-        # so a re-anchor (engage / scale change / stale recovery) with
-        # target == current_ee produces pos_err = 0 exactly. -----
+        # ----- Step 1: position task at the wrist-invariant j4_anchor.
+        # Joints 1-3 only. Two ways to form the j4 target:
+        #   locked offset (teleop) — target_j4 = target_pos + (j4−EE)_engage.
+        #     target_pos is translation-only, so a quat change does not
+        #     move joints 1-3. Wrist rotation may drift the EE; we do
+        #     not chase that with the shoulder/elbow.
+        #   unlocked (self-test) — back-project through R_target so a
+        #     full EE pose still has a consistent j4 target.
         self._fk(qpos_seed)
-        current_tool0 = self.data.site_xpos[self.site_id].copy()
-        current_R_tool0 = self.data.site_xmat[self.site_id].reshape(3, 3).copy()
-        current_J4 = self.data.site_xpos[self.j4_site_id].copy()
-        ee_to_j4_in_tool0 = current_R_tool0.T @ (current_J4 - current_tool0)
-
-        # ----- Step 2: target J4 anchor in arm-base; pos_err for Newton step -----
-        target_J4 = target_pos + R_target @ ee_to_j4_in_tool0
-        pos_err = target_J4 - current_J4
+        current_ee = self.data.site_xpos[self.site_id].copy()
+        current_R = self.data.site_xmat[self.site_id].reshape(3, 3).copy()
+        current_j4 = self.data.site_xpos[self.j4_site_id].copy()
+        if self._pos_anchor_offset is not None:
+            target_j4 = target_pos + self._pos_anchor_offset
+        else:
+            ee_to_j4_in_tool = current_R.T @ (current_j4 - current_ee)
+            target_j4 = target_pos + R_target @ ee_to_j4_in_tool
+        pos_err = target_j4 - current_j4
 
         self.last_pos_err_norm = float(np.linalg.norm(pos_err))
 
@@ -468,6 +493,18 @@ def _self_test(profile: ArmProfile | str = DK1) -> None:
     print(f"  antipode gate: parked@150°={parked} (pressure={pressure_at_park:.2f})  "
           f"tracks@100°={tracks}  [{'ok' if ok else 'FAIL'}]")
     assert ok, "antipode gate broken (wrist should park at 150°, track at 100°)"
+
+    # Locked-anchor decoupling: a pure orientation demand must not move
+    # joints 1-3 (the bug teleop hit when the position task chased EE).
+    raw.lock_position_anchor(q0)
+    out_ori = raw.solve(p0, _twisted_target(40.0), q0)
+    dq123 = float(np.linalg.norm(out_ori[:3] - q0[:3]))
+    dq456 = float(np.linalg.norm(out_ori[3:] - q0[3:6]))
+    ok = dq123 < 1e-4 and dq456 > 1e-3
+    print(f"  locked-anchor ori-only: |Δq123|={dq123:.2e}  |Δq456|={dq456:.4f}  "
+          f"[{'ok' if ok else 'FAIL'}]")
+    assert ok, "orientation target moved joints 1-3 — position lock broken"
+    raw.clear_position_anchor()
 
 
 if __name__ == "__main__":
